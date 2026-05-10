@@ -181,6 +181,19 @@ internal struct TdtDecoderV3: Sendable {
         let maxSymbolsPerStep = config.tdtConfig.maxSymbolsPerStep  // Usually 5-10
         var tokensProcessedThisChunk = 0  // Track tokens per chunk to prevent runaway decoding
 
+        // Issue #594: Guard against early-punctuation LSTM termination.
+        // When the decoder emits a sentence-final token mid-chunk, the LSTM can
+        // enter a state where the joint predicts BLANK for the remainder of the
+        // chunk, silently dropping audio. Track consecutive blank frames after a
+        // sentence-final emission; if blanks dominate for too long while frames
+        // remain, clear predictorOutput so the next step re-runs the predictor
+        // with lastToken as input, preserving LSTM hidden/cell state.
+        let blankIdForGuard = config.tdtConfig.blankId
+        let punctuationGuardBlankFrames = 30  // ~2.4s at 80ms/frame
+        let punctuationGuardFramesRemainingThreshold = 12  // ~1.0s at 80ms/frame
+        var awaitingPostPunctuationRecovery = false
+        var blankFramesSincePunctuation = 0
+
         // ===== MAIN DECODING LOOP =====
         // Process each encoder frame until we've consumed all audio
         while activeMask {
@@ -275,6 +288,11 @@ internal struct TdtDecoderV3: Sendable {
             activeMask = timeIndices < effectiveSequenceLength  // Continue if more frames
             var advanceMask = activeMask && blankMask  // Enter inner loop for blank tokens
 
+            // Issue #594: count the outer-loop blank toward the post-punctuation guard.
+            if awaitingPostPunctuationRecovery && blankMask {
+                blankFramesSincePunctuation += max(1, duration)
+            }
+
             // ===== INNER LOOP: OPTIMIZED BLANK PROCESSING =====
             // When we predict a blank token, we enter this loop to quickly skip
             // through consecutive silence/non-speech frames.
@@ -343,6 +361,25 @@ internal struct TdtDecoderV3: Sendable {
                 safeTimeIndices = min(timeIndices, lastTimestep)
                 activeMask = timeIndices < effectiveSequenceLength
                 advanceMask = activeMask && blankMask  // Exit loop if non-blank found
+
+                // Issue #594: post-punctuation blank-streak guard.
+                // After a sentence-final emission, if the inner blank loop persists
+                // beyond ~2.4s while we still have ~1s of frames in the chunk, the
+                // decoder is stuck on the cached predictor output. Clear it (while
+                // preserving lastToken and LSTM state) so the next outer iteration
+                // re-runs the predictor and can re-engage emission.
+                if awaitingPostPunctuationRecovery && blankMask {
+                    blankFramesSincePunctuation += max(1, duration)
+                    let framesRemaining = effectiveSequenceLength - timeIndices
+                    if blankFramesSincePunctuation >= punctuationGuardBlankFrames
+                        && framesRemaining >= punctuationGuardFramesRemainingThreshold
+                    {
+                        decoderState.predictorOutput = nil
+                        awaitingPostPunctuationRecovery = false
+                        blankFramesSincePunctuation = 0
+                        break  // Exit inner loop so the outer loop re-runs the predictor
+                    }
+                }
             }
             // ===== END INNER LOOP =====
 
@@ -383,6 +420,17 @@ internal struct TdtDecoderV3: Sendable {
                 } else {
                     lastEmissionTimestamp = timeIndicesCurrentLabels
                     emissionsAtThisTimestamp = 1
+                }
+
+                // Issue #594: arm the post-punctuation blank-streak guard whenever
+                // we emit a sentence-final token. Clear on any subsequent non-blank
+                // emission (the decoder has recovered on its own).
+                if ASRConstants.punctuationTokens.contains(label) {
+                    awaitingPostPunctuationRecovery = true
+                    blankFramesSincePunctuation = 0
+                } else if label != blankIdForGuard {
+                    awaitingPostPunctuationRecovery = false
+                    blankFramesSincePunctuation = 0
                 }
 
                 // Force-blank mechanism: Prevent infinite token emission at same timestamp

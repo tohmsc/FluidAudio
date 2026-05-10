@@ -6,11 +6,6 @@ struct ChunkProcessor {
 
     private let logger = AppLogger(category: "ChunkProcessor")
     private typealias TokenWindow = (token: Int, timestamp: Int, confidence: Float, duration: Int)
-    private struct TaskResult: Sendable {
-        let index: Int
-        let tokens: [TokenWindow]
-        let workerIndex: Int
-    }
     private struct IndexedToken {
         let index: Int
         let token: TokenWindow
@@ -19,21 +14,31 @@ struct ChunkProcessor {
     }
 
     // Stateless chunking aligned with CoreML reference:
-    // - process ~14.96s of audio per window (frame-aligned) to stay under encoder limit
+    // - process ~13s of audio per window (frame-aligned) to stay under encoder limit
+    //   after reserving 2.0s of audio prefix for non-first chunks
     // - 2.0s overlap (frame-aligned) to give the decoder slack when merging windows
     private let overlapSeconds: Double = 2.0
 
-    /// Context samples prepended from previous chunk for mel spectrogram stability (80ms = 1 encoder frame).
-    /// The FastConformer encoder's depthwise convolutions need left context for stable output.
-    /// Without this, the first frames of a chunk may produce features that cause all-blank predictions.
-    private let melContextSamples: Int = ASRConstants.samplesPerEncoderFrame  // 1280 samples = 80ms
+    /// Audio prefix (in seconds) prepended to non-first chunks so the FastConformer
+    /// encoder sees the same amount of leading audio it gets in streaming mode.
+    /// Issue #594: 80ms (one encoder frame) of mel-context is enough to stabilize the
+    /// boundary mel features (PR #264) but not enough to stabilize the encoder's
+    /// language-conditioned logits for non-English audio on parakeet-tdt-0.6b-v3.
+    /// Streaming uses 2.0s of leading audio and produces clean French; batch must too.
+    private let audioPrefixSeconds: Double = 2.0
+
+    /// Real audio samples prepended to non-first chunks (2.0s at 16kHz = 32000 samples).
+    private var audioPrefixSamples: Int {
+        let raw = Int(audioPrefixSeconds * Double(ASRConstants.sampleRate))
+        return raw / ASRConstants.samplesPerEncoderFrame * ASRConstants.samplesPerEncoderFrame
+    }
 
     private var maxModelSamples: Int { ASRConstants.maxModelSamples }
 
     private var chunkSamples: Int {
-        // Reserve space for context samples that will be prepended to non-first chunks.
-        // This ensures chunkSamples + melContextSamples <= maxModelSamples.
-        let maxActualChunk = maxModelSamples - melContextSamples  // 240000 - 1280 = 238720
+        // Reserve space for the 2.0s audio prefix that will be prepended to non-first chunks.
+        // This ensures chunkSamples + audioPrefixSamples <= maxModelSamples.
+        let maxActualChunk = maxModelSamples - audioPrefixSamples  // 240000 - 32000 = 208000
         let raw = max(maxActualChunk - ASRConstants.melHopSize, ASRConstants.samplesPerEncoderFrame)
         return raw / ASRConstants.samplesPerEncoderFrame * ASRConstants.samplesPerEncoderFrame
     }
@@ -64,120 +69,86 @@ struct ChunkProcessor {
         progressHandler: ((Double) async -> Void)? = nil,
         language: Language? = nil
     ) async throws -> ASRResult {
-        let requestedConcurrency = max(1, await manager.parallelChunkConcurrency)
-        let workers = await makeWorkerPool(using: manager, count: requestedConcurrency) ?? [manager]
         let decoderLayers = await manager.decoderLayerCount
         let maxModelSamples = self.maxModelSamples
+        let prefixSamples = self.audioPrefixSamples
 
-        var chunkOutputs: [[TokenWindow]?] = []
-        var availableWorkers = Array(workers.indices)
-        var inFlight = 0
+        // Issue #594: Persist decoder state across chunks so that non-first chunks
+        // continue from real linguistic context instead of SOS-priming with the blank
+        // token, which biases parakeet-tdt-0.6b-v3 toward its English prior mid-utterance.
+        var decoderState = TdtDecoderState.make(decoderLayers: decoderLayers)
+        decoderState.reset()
+
+        var chunkOutputs: [[TokenWindow]] = []
         var chunkStart = 0
         var chunkIndex = 0
 
-        func collectNextResult(
-            _ group: inout ThrowingTaskGroup<TaskResult, Error>
-        ) async throws {
-            guard inFlight > 0 else { return }
-            guard let finished = try await group.next() else { return }
-            chunkOutputs[finished.index] = finished.tokens
-            availableWorkers.append(finished.workerIndex)
-            inFlight -= 1
-        }
+        while chunkStart < totalSamples {
+            try Task.checkCancellation()
+            let candidateEnd = chunkStart + chunkSamples
+            let isLastChunk = candidateEnd >= totalSamples
+            let chunkEnd = isLastChunk ? totalSamples : candidateEnd
 
-        try await withThrowingTaskGroup(of: TaskResult.self) { group in
-            while chunkStart < totalSamples {
-                try Task.checkCancellation()
-                let candidateEnd = chunkStart + chunkSamples
-                let isLastChunk = candidateEnd >= totalSamples
-                let chunkEnd = isLastChunk ? totalSamples : candidateEnd
-
-                if chunkEnd <= chunkStart {
-                    break
-                }
-
-                // For chunks after the first, prepend context samples from the overlap region.
-                // This provides left context for the mel spectrogram STFT window and encoder convolutions.
-                let contextSamples = chunkIndex > 0 ? melContextSamples : 0
-                let contextStart = chunkStart - contextSamples
-                let chunkLengthWithContext = chunkEnd - contextStart
-                let chunkSamplesArray = try readSamples(offset: contextStart, count: chunkLengthWithContext)
-
-                if availableWorkers.isEmpty {
-                    try await collectNextResult(&group)
-                }
-                if availableWorkers.isEmpty {
-                    availableWorkers.append(0)
-                }
-
-                let workerIndex = availableWorkers.removeFirst()
-                let worker = workers[workerIndex]
-                let index = chunkIndex
-                let chunkStartOffset = chunkStart
-                chunkOutputs.append(nil)
-
-                group.addTask {
-                    var decoderState = TdtDecoderState.make(decoderLayers: decoderLayers)
-                    decoderState.reset()
-
-                    let (windowTokens, windowTimestamps, windowConfidences, windowDurations) =
-                        try await Self
-                        .transcribeChunk(
-                            samples: chunkSamplesArray,
-                            contextSamples: contextSamples,
-                            chunkStart: chunkStartOffset,
-                            isLastChunk: isLastChunk,
-                            using: worker,
-                            decoderState: &decoderState,
-                            maxModelSamples: maxModelSamples,
-                            language: language
-                        )
-
-                    guard
-                        windowTokens.count == windowTimestamps.count
-                            && windowTokens.count == windowConfidences.count
-                    else {
-                        throw ASRError.processingFailed("Token, timestamp, and confidence arrays are misaligned")
-                    }
-
-                    let durations =
-                        windowDurations.count == windowTokens.count
-                        ? windowDurations : Array(repeating: 0, count: windowTokens.count)
-
-                    let windowData: [TokenWindow] = zip(
-                        zip(zip(windowTokens, windowTimestamps), windowConfidences), durations
-                    ).map {
-                        (token: $0.0.0.0, timestamp: $0.0.0.1, confidence: $0.0.1, duration: $0.1)
-                    }
-
-                    return TaskResult(index: index, tokens: windowData, workerIndex: workerIndex)
-                }
-                inFlight += 1
-                chunkIndex += 1
-
-                if let progressHandler, !isLastChunk {
-                    let progress = min(1.0, max(0.0, Double(chunkEnd) / Double(totalSamples)))
-                    await progressHandler(progress)
-                }
-
-                if isLastChunk {
-                    break
-                }
-
-                chunkStart += strideSamples
-
-                if availableWorkers.isEmpty && inFlight > 0 {
-                    try await collectNextResult(&group)
-                }
+            if chunkEnd <= chunkStart {
+                break
             }
 
-            while inFlight > 0 {
-                try Task.checkCancellation()
-                try await collectNextResult(&group)
+            // For chunks after the first, prepend 2.0s of real audio from before
+            // chunkStart. This matches the streaming path's leading context window
+            // and gives FastConformer's depthwise convolutions enough audio history
+            // to produce language-stable logits at the chunk boundary.
+            // The first chunk has no prefix (no audio exists before sample 0).
+            let contextSamples = chunkIndex > 0 ? min(prefixSamples, chunkStart) : 0
+            let contextStart = chunkStart - contextSamples
+            let chunkLengthWithContext = chunkEnd - contextStart
+            let chunkSamplesArray = try readSamples(offset: contextStart, count: chunkLengthWithContext)
+
+            let (windowTokens, windowTimestamps, windowConfidences, windowDurations) =
+                try await Self
+                .transcribeChunk(
+                    samples: chunkSamplesArray,
+                    contextSamples: contextSamples,
+                    chunkStart: chunkStart,
+                    isLastChunk: isLastChunk,
+                    using: manager,
+                    decoderState: &decoderState,
+                    maxModelSamples: maxModelSamples,
+                    language: language
+                )
+
+            guard
+                windowTokens.count == windowTimestamps.count
+                    && windowTokens.count == windowConfidences.count
+            else {
+                throw ASRError.processingFailed("Token, timestamp, and confidence arrays are misaligned")
             }
+
+            let durations =
+                windowDurations.count == windowTokens.count
+                ? windowDurations : Array(repeating: 0, count: windowTokens.count)
+
+            let windowData: [TokenWindow] = zip(
+                zip(zip(windowTokens, windowTimestamps), windowConfidences), durations
+            ).map {
+                (token: $0.0.0.0, timestamp: $0.0.0.1, confidence: $0.0.1, duration: $0.1)
+            }
+
+            chunkOutputs.append(windowData)
+            chunkIndex += 1
+
+            if let progressHandler, !isLastChunk {
+                let progress = min(1.0, max(0.0, Double(chunkEnd) / Double(totalSamples)))
+                await progressHandler(progress)
+            }
+
+            if isLastChunk {
+                break
+            }
+
+            chunkStart += strideSamples
         }
 
-        let orderedChunkOutputs = chunkOutputs.compactMap { $0 }
+        let orderedChunkOutputs = chunkOutputs
 
         guard var mergedTokens = orderedChunkOutputs.first else {
             return await manager.processTranscriptionResult(
@@ -214,22 +185,6 @@ struct ChunkProcessor {
             audioSamples: [],
             processingTime: Date().timeIntervalSince(startTime)
         )
-    }
-
-    private func makeWorkerPool(using manager: AsrManager, count: Int) async -> [AsrManager]? {
-        guard count > 0 else { return nil }
-        var workers: [AsrManager] = [manager]
-        if count == 1 {
-            return workers
-        }
-        for _ in 1..<count {
-            guard let clone = await manager.makeWorkerClone() else {
-                return nil
-            }
-            workers.append(clone)
-        }
-        logger.debug("ChunkProcessor using worker pool of size \(workers.count)")
-        return workers
     }
 
     private func readSamples(offset: Int, count: Int) throws -> [Float] {
