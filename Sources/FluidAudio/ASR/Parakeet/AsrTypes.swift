@@ -23,6 +23,26 @@ public struct ASRConfig: Sendable {
     /// Default: 480,000 samples (~30 seconds at 16kHz)
     public let streamingThreshold: Int
 
+    /// Opt-in to multilingual-friendly chunk-boundary continuity for batch
+    /// long-form transcription. Issue #594.
+    ///
+    /// Default `false`: chunks are processed in parallel with a fresh
+    /// `TdtDecoderState` (SOS-primed) per chunk. This is the historical
+    /// behavior and is tuned for English LibriSpeech (WER 2.64% on
+    /// `test-clean`).
+    ///
+    /// `true`: chunks are processed sequentially with `TdtDecoderState`
+    /// (LSTM hidden/cell + lastToken + predictorOutput) persisted across
+    /// boundaries, and a 2.0s real-audio prefix is prepended to chunks
+    /// N>=1 to give the FastConformer encoder enough left context to
+    /// produce language-stable logits. Required for non-English audio on
+    /// `parakeet-tdt-0.6b-v3-coreml`, which otherwise drifts back to its
+    /// English-biased prior at each ~15s chunk boundary.
+    ///
+    /// Trade-off: enabling this regresses English LibriSpeech WER (~4.40%
+    /// on `test-clean`) and serializes chunk processing, so it is opt-in.
+    public let multilingualChunkContinuity: Bool
+
     public static let `default` = ASRConfig()
 
     public init(
@@ -31,7 +51,8 @@ public struct ASRConfig: Sendable {
         encoderHiddenSize: Int = ASRConstants.encoderHiddenSize,
         parallelChunkConcurrency: Int = 4,
         streamingEnabled: Bool = true,
-        streamingThreshold: Int = 480_000
+        streamingThreshold: Int = 480_000,
+        multilingualChunkContinuity: Bool = false
     ) {
         self.sampleRate = sampleRate
         self.tdtConfig = tdtConfig
@@ -39,6 +60,7 @@ public struct ASRConfig: Sendable {
         self.parallelChunkConcurrency = max(1, parallelChunkConcurrency)
         self.streamingEnabled = streamingEnabled
         self.streamingThreshold = streamingThreshold
+        self.multilingualChunkContinuity = multilingualChunkContinuity
     }
 }
 

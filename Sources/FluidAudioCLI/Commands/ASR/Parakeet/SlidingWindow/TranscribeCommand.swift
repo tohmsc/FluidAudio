@@ -216,6 +216,7 @@ enum TranscribeCommand {
         var parakeetVariant: StreamingModelVariant?
         var language: Language?
         var encoderPrecision: ParakeetEncoderPrecision = .int8
+        var multilingualChunkContinuity = false
 
         // Parse options
         var i = 1
@@ -293,6 +294,9 @@ enum TranscribeCommand {
                     encoderPrecision = precision
                     i += 1
                 }
+            case "--multilingual-chunks":
+                // Issue #594: opt-in chunk-boundary continuity for non-English audio.
+                multilingualChunkContinuity = true
             default:
                 logger.warning("Warning: Unknown option: \(arguments[i])")
             }
@@ -317,7 +321,8 @@ enum TranscribeCommand {
             await testBatchTranscription(
                 audioFile: audioFile, showMetadata: showMetadata, wordTimestamps: wordTimestamps,
                 outputJsonPath: outputJsonPath, modelVersion: modelVersion, customVocabPath: customVocabPath,
-                modelDir: modelDir, language: language, encoderPrecision: encoderPrecision)
+                modelDir: modelDir, language: language, encoderPrecision: encoderPrecision,
+                multilingualChunkContinuity: multilingualChunkContinuity)
         }
     }
 
@@ -325,7 +330,8 @@ enum TranscribeCommand {
     private static func testBatchTranscription(
         audioFile: String, showMetadata: Bool, wordTimestamps: Bool, outputJsonPath: String?,
         modelVersion: AsrModelVersion, customVocabPath: String?, modelDir: String? = nil,
-        language: Language? = nil, encoderPrecision: ParakeetEncoderPrecision = .int8
+        language: Language? = nil, encoderPrecision: ParakeetEncoderPrecision = .int8,
+        multilingualChunkContinuity: Bool = false
     ) async {
         do {
             // Initialize ASR models
@@ -340,7 +346,8 @@ enum TranscribeCommand {
             let tdtConfig = TdtConfig(blankId: modelVersion.blankId)
             let asrConfig = ASRConfig(
                 tdtConfig: tdtConfig,
-                encoderHiddenSize: modelVersion.encoderHiddenSize
+                encoderHiddenSize: modelVersion.encoderHiddenSize,
+                multilingualChunkContinuity: multilingualChunkContinuity
             )
             let asrManager = AsrManager(config: asrConfig)
             try await asrManager.loadModels(models)
@@ -894,6 +901,7 @@ enum TranscribeCommand {
                 --model-version <version>  ASR model version: v2, v3, or tdt-ctc-110m (default: v3)
                 --model-dir <path>     Path to local model directory (skips download)
                 --custom-vocab <file>  Apply vocabulary boosting using terms from file (batch mode only)
+                --multilingual-chunks  Opt-in chunk-boundary continuity for non-English batch transcription (issue #594)
                 --parakeet-variant <variant>  Use any Parakeet model via StreamingAsrManager protocol
 
             Streaming variants (for --parakeet-variant):

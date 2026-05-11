@@ -650,6 +650,7 @@ extension ASRBenchmark {
         var streamingChunkDuration = 10.0
         var useStreamingEou = false
         var modelVersion: AsrModelVersion = .v3  // Default to v3
+        var multilingualChunkContinuity = false
 
         // Check for help flag first
         if arguments.contains("--help") || arguments.contains("-h") {
@@ -717,6 +718,9 @@ extension ASRBenchmark {
                     }
                     i += 1
                 }
+            case "--multilingual-chunks":
+                // Issue #594: opt-in chunk-boundary continuity for non-English audio.
+                multilingualChunkContinuity = true
             default:
                 break
             }
@@ -743,6 +747,7 @@ extension ASRBenchmark {
         logger.info("   Auto-download: \(autoDownload ? "enabled" : "disabled")")
         logger.info("   Test streaming: \(testStreaming ? "enabled" : "disabled")")
         logger.info("   Streaming EOU: \(useStreamingEou ? "enabled" : "disabled")")
+        logger.info("   Multilingual chunks (#594): \(multilingualChunkContinuity ? "enabled" : "disabled")")
         if testStreaming {
             logger.info("   Chunk duration: \(streamingChunkDuration)s")
         }
@@ -764,7 +769,8 @@ extension ASRBenchmark {
         let tdtConfig = TdtConfig(blankId: modelVersion.blankId)
         let asrConfig = ASRConfig(
             tdtConfig: tdtConfig,
-            encoderHiddenSize: modelVersion.encoderHiddenSize
+            encoderHiddenSize: modelVersion.encoderHiddenSize,
+            multilingualChunkContinuity: multilingualChunkContinuity
         )
 
         let asrManager = AsrManager(config: asrConfig)
@@ -1035,6 +1041,7 @@ extension ASRBenchmark {
                 --no-auto-download        Disable automatic dataset download
                 --test-streaming          Enable streaming simulation mode
                 --chunk-duration <secs>   Chunk duration for streaming mode (default: 0.1s, min: 1.0s)
+                --multilingual-chunks     Opt-in chunk-boundary continuity for non-English batch (issue #594)
                 --help, -h               Show this help message
 
             Description:

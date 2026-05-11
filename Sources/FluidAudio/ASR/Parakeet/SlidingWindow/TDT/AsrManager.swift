@@ -29,6 +29,12 @@ public actor AsrManager {
         config.parallelChunkConcurrency
     }
 
+    /// Issue #594: opt-in flag exposed to `ChunkProcessor` for the
+    /// multilingual chunk-boundary continuity path.
+    internal var multilingualChunkContinuity: Bool {
+        config.multilingualChunkContinuity
+    }
+
     /// Cached vocabulary loaded once during initialization
     internal var vocabulary: [Int: String] = [:]
     #if DEBUG
@@ -231,7 +237,8 @@ public actor AsrManager {
                 encoderHiddenSize: workingConfig.encoderHiddenSize,
                 parallelChunkConcurrency: workingConfig.parallelChunkConcurrency,
                 streamingEnabled: workingConfig.streamingEnabled,
-                streamingThreshold: workingConfig.streamingThreshold
+                streamingThreshold: workingConfig.streamingThreshold,
+                multilingualChunkContinuity: workingConfig.multilingualChunkContinuity
             )
         }
 
@@ -244,7 +251,8 @@ public actor AsrManager {
                 encoderHiddenSize: models.version.encoderHiddenSize,
                 parallelChunkConcurrency: workingConfig.parallelChunkConcurrency,
                 streamingEnabled: workingConfig.streamingEnabled,
-                streamingThreshold: workingConfig.streamingThreshold
+                streamingThreshold: workingConfig.streamingThreshold,
+                multilingualChunkContinuity: workingConfig.multilingualChunkContinuity
             )
         } else {
             adaptedConfig = workingConfig

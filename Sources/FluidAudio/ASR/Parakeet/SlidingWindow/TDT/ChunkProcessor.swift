@@ -6,6 +6,11 @@ struct ChunkProcessor {
 
     private let logger = AppLogger(category: "ChunkProcessor")
     private typealias TokenWindow = (token: Int, timestamp: Int, confidence: Float, duration: Int)
+    private struct TaskResult: Sendable {
+        let index: Int
+        let tokens: [TokenWindow]
+        let workerIndex: Int
+    }
     private struct IndexedToken {
         let index: Int
         let token: TokenWindow
@@ -14,20 +19,36 @@ struct ChunkProcessor {
     }
 
     // Stateless chunking aligned with CoreML reference:
-    // - process ~13s of audio per window (frame-aligned) to stay under encoder limit
-    //   after reserving 2.0s of audio prefix for non-first chunks
-    // - 2.0s overlap (frame-aligned) to give the decoder slack when merging windows
+    // - Default path (multilingualChunkContinuity = false): ~14.96s of audio
+    //   per window (frame-aligned), 80ms (one encoder frame) of left context
+    //   prepended to non-first chunks for mel stability (PR #264).
+    // - Multilingual continuity path (multilingualChunkContinuity = true):
+    //   ~13s per window after reserving 2.0s of real audio prefix for
+    //   non-first chunks (Issue #594).
+    // - 2.0s overlap (frame-aligned) to give the decoder slack when merging
+    //   windows in both paths.
     private let overlapSeconds: Double = 2.0
 
-    /// Audio prefix (in seconds) prepended to non-first chunks so the FastConformer
-    /// encoder sees the same amount of leading audio it gets in streaming mode.
-    /// Issue #594: 80ms (one encoder frame) of mel-context is enough to stabilize the
-    /// boundary mel features (PR #264) but not enough to stabilize the encoder's
-    /// language-conditioned logits for non-English audio on parakeet-tdt-0.6b-v3.
-    /// Streaming uses 2.0s of leading audio and produces clean French; batch must too.
+    /// Context samples prepended from previous chunk for mel spectrogram
+    /// stability in the default (parallel) path: 80ms = 1 encoder frame.
+    /// The FastConformer encoder's depthwise convolutions need left context
+    /// for stable output. Without this, the first frames of a chunk may
+    /// produce features that cause all-blank predictions.
+    private let melContextSamples: Int = ASRConstants.samplesPerEncoderFrame  // 1280 samples = 80ms
+
+    /// Audio prefix (in seconds) prepended to non-first chunks on the
+    /// multilingual continuity path so the FastConformer encoder sees the
+    /// same amount of leading audio it gets in streaming mode.
+    /// Issue #594: 80ms (one encoder frame) of mel-context is enough to
+    /// stabilize the boundary mel features (PR #264) but not enough to
+    /// stabilize the encoder's language-conditioned logits for non-English
+    /// audio on parakeet-tdt-0.6b-v3. Streaming uses 2.0s of leading audio
+    /// and produces clean French; the multilingual continuity batch path
+    /// matches.
     private let audioPrefixSeconds: Double = 2.0
 
-    /// Real audio samples prepended to non-first chunks (2.0s at 16kHz = 32000 samples).
+    /// Real audio samples prepended to non-first chunks on the multilingual
+    /// continuity path (2.0s at 16kHz = 32000 samples, frame-aligned).
     private var audioPrefixSamples: Int {
         let raw = Int(audioPrefixSeconds * Double(ASRConstants.sampleRate))
         return raw / ASRConstants.samplesPerEncoderFrame * ASRConstants.samplesPerEncoderFrame
@@ -35,20 +56,33 @@ struct ChunkProcessor {
 
     private var maxModelSamples: Int { ASRConstants.maxModelSamples }
 
-    private var chunkSamples: Int {
-        // Reserve space for the 2.0s audio prefix that will be prepended to non-first chunks.
-        // This ensures chunkSamples + audioPrefixSamples <= maxModelSamples.
+    /// Default (parallel) chunk size: reserves only 80ms of mel context.
+    private var defaultChunkSamples: Int {
+        let maxActualChunk = maxModelSamples - melContextSamples  // 240000 - 1280 = 238720
+        let raw = max(maxActualChunk - ASRConstants.melHopSize, ASRConstants.samplesPerEncoderFrame)
+        return raw / ASRConstants.samplesPerEncoderFrame * ASRConstants.samplesPerEncoderFrame
+    }
+
+    /// Multilingual continuity chunk size: reserves 2.0s for audio prefix
+    /// on non-first chunks (Issue #594).
+    private var multilingualChunkSamples: Int {
         let maxActualChunk = maxModelSamples - audioPrefixSamples  // 240000 - 32000 = 208000
         let raw = max(maxActualChunk - ASRConstants.melHopSize, ASRConstants.samplesPerEncoderFrame)
         return raw / ASRConstants.samplesPerEncoderFrame * ASRConstants.samplesPerEncoderFrame
     }
-    private var overlapSamples: Int {
+
+    private func chunkSamples(multilingualContinuity: Bool) -> Int {
+        multilingualContinuity ? multilingualChunkSamples : defaultChunkSamples
+    }
+
+    private func overlapSamples(forChunkSamples chunkSamples: Int) -> Int {
         let requested = Int(overlapSeconds * Double(ASRConstants.sampleRate))
         let capped = min(requested, chunkSamples / 2)
         return capped / ASRConstants.samplesPerEncoderFrame * ASRConstants.samplesPerEncoderFrame
     }
-    private var strideSamples: Int {
-        let raw = max(chunkSamples - overlapSamples, ASRConstants.samplesPerEncoderFrame)
+
+    private func strideSamples(forChunkSamples chunkSamples: Int) -> Int {
+        let raw = max(chunkSamples - overlapSamples(forChunkSamples: chunkSamples), ASRConstants.samplesPerEncoderFrame)
         return raw / ASRConstants.samplesPerEncoderFrame * ASRConstants.samplesPerEncoderFrame
     }
 
@@ -69,13 +103,187 @@ struct ChunkProcessor {
         progressHandler: ((Double) async -> Void)? = nil,
         language: Language? = nil
     ) async throws -> ASRResult {
+        let multilingualContinuity = await manager.multilingualChunkContinuity
+
+        // Issue #594: branch on the opt-in flag so the default English
+        // baseline (parallel chunks, fresh SOS per chunk, 80ms mel context)
+        // is preserved bit-for-bit, and only callers that explicitly enable
+        // multilingual continuity get the heavier sequential/persisted path.
+        let chunkOutputs: [[TokenWindow]]
+        if multilingualContinuity {
+            chunkOutputs = try await processWithMultilingualContinuity(
+                using: manager,
+                progressHandler: progressHandler,
+                language: language
+            )
+        } else {
+            chunkOutputs = try await processWithParallelChunks(
+                using: manager,
+                progressHandler: progressHandler,
+                language: language
+            )
+        }
+
+        return await mergeAndFinalize(
+            chunkOutputs: chunkOutputs,
+            startTime: startTime,
+            manager: manager
+        )
+    }
+
+    // MARK: - Default (parallel, English-tuned) chunk path
+
+    /// Default chunk processing: identical to origin/main behavior.
+    /// Chunks are run in parallel on cloned manager workers, each starting
+    /// from a fresh SOS-primed `TdtDecoderState`. Only 80ms of mel context
+    /// is prepended to non-first chunks for STFT stability.
+    private func processWithParallelChunks(
+        using manager: AsrManager,
+        progressHandler: ((Double) async -> Void)?,
+        language: Language?
+    ) async throws -> [[TokenWindow]] {
+        let requestedConcurrency = max(1, await manager.parallelChunkConcurrency)
+        let workers = await makeWorkerPool(using: manager, count: requestedConcurrency) ?? [manager]
+        let decoderLayers = await manager.decoderLayerCount
+        let maxModelSamples = self.maxModelSamples
+        let chunkSamples = self.chunkSamples(multilingualContinuity: false)
+        let strideSamples = self.strideSamples(forChunkSamples: chunkSamples)
+        let melContextSamples = self.melContextSamples
+
+        var chunkOutputs: [[TokenWindow]?] = []
+        var availableWorkers = Array(workers.indices)
+        var inFlight = 0
+        var chunkStart = 0
+        var chunkIndex = 0
+
+        func collectNextResult(
+            _ group: inout ThrowingTaskGroup<TaskResult, Error>
+        ) async throws {
+            guard inFlight > 0 else { return }
+            guard let finished = try await group.next() else { return }
+            chunkOutputs[finished.index] = finished.tokens
+            availableWorkers.append(finished.workerIndex)
+            inFlight -= 1
+        }
+
+        try await withThrowingTaskGroup(of: TaskResult.self) { group in
+            while chunkStart < totalSamples {
+                try Task.checkCancellation()
+                let candidateEnd = chunkStart + chunkSamples
+                let isLastChunk = candidateEnd >= totalSamples
+                let chunkEnd = isLastChunk ? totalSamples : candidateEnd
+
+                if chunkEnd <= chunkStart {
+                    break
+                }
+
+                // For chunks after the first, prepend context samples from the overlap region.
+                // This provides left context for the mel spectrogram STFT window and encoder convolutions.
+                let contextSamples = chunkIndex > 0 ? melContextSamples : 0
+                let contextStart = chunkStart - contextSamples
+                let chunkLengthWithContext = chunkEnd - contextStart
+                let chunkSamplesArray = try readSamples(offset: contextStart, count: chunkLengthWithContext)
+
+                if availableWorkers.isEmpty {
+                    try await collectNextResult(&group)
+                }
+                if availableWorkers.isEmpty {
+                    availableWorkers.append(0)
+                }
+
+                let workerIndex = availableWorkers.removeFirst()
+                let worker = workers[workerIndex]
+                let index = chunkIndex
+                let chunkStartOffset = chunkStart
+                chunkOutputs.append(nil)
+
+                group.addTask {
+                    var decoderState = TdtDecoderState.make(decoderLayers: decoderLayers)
+                    decoderState.reset()
+
+                    let (windowTokens, windowTimestamps, windowConfidences, windowDurations) =
+                        try await Self
+                        .transcribeChunk(
+                            samples: chunkSamplesArray,
+                            contextSamples: contextSamples,
+                            chunkStart: chunkStartOffset,
+                            isLastChunk: isLastChunk,
+                            using: worker,
+                            decoderState: &decoderState,
+                            maxModelSamples: maxModelSamples,
+                            language: language
+                        )
+
+                    guard
+                        windowTokens.count == windowTimestamps.count
+                            && windowTokens.count == windowConfidences.count
+                    else {
+                        throw ASRError.processingFailed("Token, timestamp, and confidence arrays are misaligned")
+                    }
+
+                    let durations =
+                        windowDurations.count == windowTokens.count
+                        ? windowDurations : Array(repeating: 0, count: windowTokens.count)
+
+                    let windowData: [TokenWindow] = zip(
+                        zip(zip(windowTokens, windowTimestamps), windowConfidences), durations
+                    ).map {
+                        (token: $0.0.0.0, timestamp: $0.0.0.1, confidence: $0.0.1, duration: $0.1)
+                    }
+
+                    return TaskResult(index: index, tokens: windowData, workerIndex: workerIndex)
+                }
+                inFlight += 1
+                chunkIndex += 1
+
+                if let progressHandler, !isLastChunk {
+                    let progress = min(1.0, max(0.0, Double(chunkEnd) / Double(totalSamples)))
+                    await progressHandler(progress)
+                }
+
+                if isLastChunk {
+                    break
+                }
+
+                chunkStart += strideSamples
+
+                if availableWorkers.isEmpty && inFlight > 0 {
+                    try await collectNextResult(&group)
+                }
+            }
+
+            while inFlight > 0 {
+                try Task.checkCancellation()
+                try await collectNextResult(&group)
+            }
+        }
+
+        return chunkOutputs.compactMap { $0 }
+    }
+
+    // MARK: - Multilingual continuity (sequential, persisted) chunk path
+
+    /// Issue #594 chunk processing: serialize chunks and persist
+    /// `TdtDecoderState` (LSTM hidden/cell + lastToken + predictorOutput)
+    /// across boundaries, prepend a 2.0s real-audio prefix to chunks N>=1.
+    /// Required for non-English audio on parakeet-tdt-0.6b-v3, which
+    /// otherwise drifts back to its English-biased prior at each chunk
+    /// boundary via SOS-priming.
+    private func processWithMultilingualContinuity(
+        using manager: AsrManager,
+        progressHandler: ((Double) async -> Void)?,
+        language: Language?
+    ) async throws -> [[TokenWindow]] {
         let decoderLayers = await manager.decoderLayerCount
         let maxModelSamples = self.maxModelSamples
         let prefixSamples = self.audioPrefixSamples
+        let chunkSamples = self.chunkSamples(multilingualContinuity: true)
+        let strideSamples = self.strideSamples(forChunkSamples: chunkSamples)
 
-        // Issue #594: Persist decoder state across chunks so that non-first chunks
-        // continue from real linguistic context instead of SOS-priming with the blank
-        // token, which biases parakeet-tdt-0.6b-v3 toward its English prior mid-utterance.
+        // Issue #594: Persist decoder state across chunks so that non-first
+        // chunks continue from real linguistic context instead of
+        // SOS-priming with the blank token, which biases
+        // parakeet-tdt-0.6b-v3 toward its English prior mid-utterance.
         var decoderState = TdtDecoderState.make(decoderLayers: decoderLayers)
         decoderState.reset()
 
@@ -93,11 +301,12 @@ struct ChunkProcessor {
                 break
             }
 
-            // For chunks after the first, prepend 2.0s of real audio from before
-            // chunkStart. This matches the streaming path's leading context window
-            // and gives FastConformer's depthwise convolutions enough audio history
-            // to produce language-stable logits at the chunk boundary.
-            // The first chunk has no prefix (no audio exists before sample 0).
+            // For chunks after the first, prepend 2.0s of real audio from
+            // before chunkStart. This matches the streaming path's leading
+            // context window and gives FastConformer's depthwise
+            // convolutions enough audio history to produce language-stable
+            // logits at the chunk boundary. The first chunk has no prefix
+            // (no audio exists before sample 0).
             let contextSamples = chunkIndex > 0 ? min(prefixSamples, chunkStart) : 0
             let contextStart = chunkStart - contextSamples
             let chunkLengthWithContext = chunkEnd - contextStart
@@ -148,9 +357,17 @@ struct ChunkProcessor {
             chunkStart += strideSamples
         }
 
-        let orderedChunkOutputs = chunkOutputs
+        return chunkOutputs
+    }
 
-        guard var mergedTokens = orderedChunkOutputs.first else {
+    // MARK: - Shared merge / finalize
+
+    private func mergeAndFinalize(
+        chunkOutputs: [[TokenWindow]],
+        startTime: Date,
+        manager: AsrManager
+    ) async -> ASRResult {
+        guard var mergedTokens = chunkOutputs.first else {
             return await manager.processTranscriptionResult(
                 tokenIds: [],
                 timestamps: [],
@@ -161,8 +378,8 @@ struct ChunkProcessor {
             )
         }
 
-        if orderedChunkOutputs.count > 1 {
-            for chunk in orderedChunkOutputs.dropFirst() {
+        if chunkOutputs.count > 1 {
+            for chunk in chunkOutputs.dropFirst() {
                 mergedTokens = mergeChunks(mergedTokens, chunk)
             }
         }
@@ -185,6 +402,22 @@ struct ChunkProcessor {
             audioSamples: [],
             processingTime: Date().timeIntervalSince(startTime)
         )
+    }
+
+    private func makeWorkerPool(using manager: AsrManager, count: Int) async -> [AsrManager]? {
+        guard count > 0 else { return nil }
+        var workers: [AsrManager] = [manager]
+        if count == 1 {
+            return workers
+        }
+        for _ in 1..<count {
+            guard let clone = await manager.makeWorkerClone() else {
+                return nil
+            }
+            workers.append(clone)
+        }
+        logger.debug("ChunkProcessor using worker pool of size \(workers.count)")
+        return workers
     }
 
     private func readSamples(offset: Int, count: Int) throws -> [Float] {
